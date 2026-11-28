@@ -1,0 +1,177 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<title>崩溃风暴 · 转储写盘模拟</title>
+<style>
+  body { font-family: -apple-system, "PingFang SC", monospace; background:#0f1115; color:#dde1e6; margin:0; padding:16px 24px; }
+  h1 { font-size:20px; } h2 { font-size:15px; color:#9aa4b2; font-weight:normal; }
+  button { background:#1f2630; color:#dde1e6; border:1px solid #3a4552; border-radius:6px; padding:6px 14px; margin:3px; cursor:pointer; font-size:13px; }
+  button.active { background:#2f6feb; border-color:#2f6feb; }
+  button.run { background:#232a33; } button.run.active { background:#1f6f4b; border-color:#1f6f4b; }
+  .desc { color:#9aa4b2; font-size:13px; max-width:1100px; line-height:1.6; margin:8px 0; }
+  canvas { background:#151a21; border:1px solid #2a323d; border-radius:8px; margin:6px 0; display:block; }
+  table { border-collapse:collapse; font-size:12.5px; margin:10px 0; }
+  td, th { border:1px solid #2a323d; padding:5px 10px; text-align:left; }
+  th { background:#1c222b; }
+  .notes li { font-size:13px; color:#c8d0da; margin:4px 0; }
+  .chart-title { font-size:13px; color:#8b96a3; margin:10px 0 2px; }
+  .legend { font-size:12px; color:#9aa4b2; }
+  .legend span { margin-right:14px; }
+</style>
+</head>
+<body>
+<h1>崩溃风暴 · 转储写盘模拟</h1>
+<div id="scenBtns"></div>
+<div id="runBtns"></div>
+<div class="desc" id="desc"></div>
+<div id="charts"></div>
+<div id="metrics"></div>
+<div id="table"></div>
+<ul class="notes" id="notes"></ul>
+
+<script>
+const EV_COLOR = {crash:'#f85149', dump_start:'#d29922', dump_end:'#58a6ff', restart:'#3fb950',
+  machine_dead:'#ffffff', summary_dump:'#bc8cff', dump_evict:'#8b949e'};
+const EV_LABEL = {crash:'崩溃', dump_start:'转储开始', dump_end:'转储完成', restart:'拉起',
+  machine_dead:'整机挂掉', summary_dump:'摘要转储', dump_evict:'淘汰旧转储'};
+const SVC_COLORS = ['#58a6ff','#3fb950','#d29922','#bc8cff','#f778ba','#79c0ff'];
+let scenarios = [], cur = null, curRun = 0;
+
+async function boot() {
+  scenarios = await (await fetch('/api/scenarios')).json();
+  const bar = document.getElementById('scenBtns');
+  scenarios.forEach(s => {
+    const b = document.createElement('button');
+    b.textContent = s.title; b.id = 'btn-' + s.name;
+    b.onclick = () => load(s.name);
+    bar.appendChild(b);
+  });
+  load('s1');
+}
+
+async function load(name) {
+  cur = await (await fetch('/api/run?s=' + name)).json();
+  curRun = 0;
+  scenarios.forEach(s => document.getElementById('btn-' + s.name).className = s.name === name ? 'active' : '');
+  document.getElementById('desc').textContent = cur.description;
+  renderRunBtns(); render();
+}
+
+function renderRunBtns() {
+  const bar = document.getElementById('runBtns');
+  bar.innerHTML = '';
+  cur.runs.forEach((r, i) => {
+    const b = document.createElement('button');
+    b.textContent = r.machine + ' · ' + r.label; b.className = 'run';
+    b.onclick = () => { curRun = i; renderRunBtns(); render(); };
+    if (i === curRun) b.classList.add('active');
+    bar.appendChild(b);
+  });
+}
+
+function xOf(t, dur, W, pad) { return pad + t / dur * (W - 2 * pad); }
+
+function drawChart(cv, title, yLabel, series, opts) {
+  const W = 1100, H = 240, pad = 46;
+  cv.width = W; cv.height = H;
+  const ctx = cv.getContext('2d');
+  const dur = cur.duration;
+  const logY = opts && opts.logY;
+  let ymax = 0;
+  series.forEach(s => s.data.forEach(v => { if (v > ymax) ymax = v; }));
+  (opts?.hlines || []).forEach(h => { if (h.y > ymax) ymax = h.y; });
+  ymax *= 1.08; if (ymax === 0) ymax = 1;
+  const yOf = v => {
+    if (logY) {
+      const lo = Math.log10(1), hi = Math.log10(Math.max(ymax, 10));
+      return H - pad - (Math.log10(Math.max(v, 1)) - lo) / (hi - lo) * (H - 2 * pad);
+    }
+    return H - pad - v / ymax * (H - 2 * pad);
+  };
+  // grid
+  ctx.strokeStyle = '#232a33'; ctx.fillStyle = '#6e7781'; ctx.font = '11px monospace';
+  for (let i = 0; i <= 5; i++) {
+    const t = dur * i / 5, x = xOf(t, dur, W, pad);
+    ctx.beginPath(); ctx.moveTo(x, pad / 2); ctx.lineTo(x, H - pad); ctx.stroke();
+    ctx.fillText(t.toFixed(0) + 's', x - 10, H - pad + 14);
+  }
+  for (let i = 0; i <= 4; i++) {
+    const v = ymax / 1.08 * i / 4, y = yOf(logY ? Math.max(v, 1) : v);
+    ctx.beginPath(); ctx.moveTo(pad, y); ctx.lineTo(W - pad, y); ctx.stroke();
+    ctx.fillText(logY ? (v >= 1000 ? (v/1000).toFixed(1) + 'k' : v.toFixed(0)) : v.toFixed(1), 4, y + 3);
+  }
+  ctx.fillStyle = '#8b96a3'; ctx.fillText(title + (yLabel ? '  (' + yLabel + ')' : ''), pad, 16);
+  // hlines (capacity / SLO)
+  (opts?.hlines || []).forEach(h => {
+    ctx.strokeStyle = h.color; ctx.setLineDash([6, 4]);
+    ctx.beginPath(); ctx.moveTo(pad, yOf(h.y)); ctx.lineTo(W - pad, yOf(h.y)); ctx.stroke();
+    ctx.setLineDash([]); ctx.fillStyle = h.color; ctx.fillText(h.label, W - pad - 150, yOf(h.y) - 4);
+  });
+  // events
+  (opts?.events ? cur.runs[curRun].events : []).forEach(e => {
+    const x = xOf(e.t, dur, W, pad);
+    ctx.strokeStyle = EV_COLOR[e.type] || '#666';
+    ctx.globalAlpha = e.type === 'crash' || e.type === 'machine_dead' ? 0.9 : 0.35;
+    ctx.beginPath(); ctx.moveTo(x, pad / 2); ctx.lineTo(x, H - pad); ctx.stroke();
+    ctx.globalAlpha = 1;
+  });
+  // series
+  series.forEach(s => {
+    ctx.strokeStyle = s.color; ctx.lineWidth = s.dash ? 1.2 : 1.6;
+    ctx.setLineDash(s.dash ? [5, 4] : []);
+    ctx.beginPath();
+    s.data.forEach((v, i) => {
+      const x = xOf(cur.runs[curRun].t[i], dur, W, pad), y = yOf(Math.max(v, logY ? 1 : 0));
+      i === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y);
+    });
+    ctx.stroke(); ctx.setLineDash([]); ctx.lineWidth = 1;
+  });
+  return ymax;
+}
+
+function render() {
+  const run = cur.runs[curRun];
+  const box = document.getElementById('charts');
+  box.innerHTML = '';
+  const mk = (title) => {
+    const d = document.createElement('div'); d.className = 'chart-title'; d.textContent = title;
+    const c = document.createElement('canvas'); box.appendChild(d); box.appendChild(c); return c;
+  };
+  // 1. 带宽
+  drawChart(mk('磁盘带宽'), 'MB/s', [
+    {data: run.bwUsed, color: '#58a6ff'},
+  ], {events: true, hlines: [{y: run.bwCapMBps, color: '#f85149', label: '带宽上限 ' + run.bwCapMBps + 'MB/s'}]});
+  // 2. 磁盘空间(推演 vs 模拟)
+  drawChart(mk('磁盘占用(实线=模拟按字节统计,虚线=推演)  最大偏差 ' + run.maxDevGB.toFixed(3) + ' GB'), 'GB', [
+    {data: run.diskUsedGB, color: '#3fb950'},
+    {data: run.predDiskGB, color: '#e3b341', dash: true},
+  ], {events: true, hlines: [{y: run.diskCapGB, color: '#f85149', label: '磁盘容量 ' + run.diskCapGB + 'GB'}]});
+  // 3. 延迟
+  const latSeries = run.services.map((s, i) => ({data: s.latencyMs, color: SVC_COLORS[i % SVC_COLORS.length]}));
+  const hlines = run.services.slice(0, 1).map(s => ({y: s.sloMs, color: '#f85149', label: 'SLO ' + s.sloMs + 'ms'}));
+  drawChart(mk('同机服务接口延迟(对数轴,30000ms = 超时/宕机)'), 'ms', latSeries, {events: true, logY: true, hlines});
+  // legend
+  const lg = document.createElement('div'); lg.className = 'legend';
+  lg.innerHTML = run.services.map((s, i) =>
+    `<span style="color:${SVC_COLORS[i % SVC_COLORS.length]}">■ ${s.name} (SLO ${s.sloMs}ms)</span>`).join('') +
+    '<br>' + Object.keys(EV_COLOR).map(k => `<span style="color:${EV_COLOR[k]}">| ${EV_LABEL[k]}</span>`).join('');
+  box.appendChild(lg);
+  // metrics
+  let mh = '<table><tr><th colspan="2">' + run.machine + ' · ' + run.label + '</th></tr>';
+  run.metrics.forEach(m => { if (m[0] !== '_sim') mh += `<tr><td>${m[0]}</td><td>${m[1]}</td></tr>`; });
+  document.getElementById('metrics').innerHTML = mh + '</table>';
+  // comparison table
+  let th = '';
+  if (cur.headers && cur.headers.length) {
+    th = '<table><tr>' + cur.headers.map(h => `<th>${h}</th>`).join('') + '</tr>' +
+      cur.rows.map(r => '<tr>' + r.map(c => `<td>${c}</td>`).join('') + '</tr>').join('') + '</table>';
+  }
+  document.getElementById('table').innerHTML = th;
+  document.getElementById('notes').innerHTML = cur.notes.map(n => `<li>${n}</li>`).join('');
+}
+
+boot();
+</script>
+</body>
+</html>
